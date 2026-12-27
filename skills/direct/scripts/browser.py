@@ -6,6 +6,7 @@
 
   login                      открыть окно, дождаться ручного входа и закрыть его
   status                     проверить, жива ли сессия
+  look [URL] [--do ШАГ]...   выполнить шаги и показать экран: роли и видимые названия. Работает при любой вёрстке
   text URL [--out F]         текст страницы
   shot URL FILE.png          снимок страницы
   capture URL DIR            сохранить JSON-ответы, которые грузит страница
@@ -14,7 +15,9 @@
   snapshot DIR               список кампаний и отчёты для audit.py
 
 Профиль: $YD_BROWSER_PROFILE или ~/.yandex-direct-skills/profile
-Коды выхода: 0 готово, 1 ошибка, 2 нужен вход, 3 капча
+Коды выхода: 0 готово, 1 ошибка, 2 нужен вход, 3 капча, 4 короткий путь (report, snapshot) сломан, работай через look
+
+report и snapshot повторяют внутренние запросы интерфейса. Это ускорение, а не основа: см. references/adapt.md
 """
 import argparse
 import datetime as dt
@@ -27,7 +30,7 @@ import time
 from pathlib import Path
 from urllib.parse import parse_qsl, urlsplit
 
-from yd import prepare
+from yd import Parts, suspicious
 
 HOME = "https://direct.yandex.ru/dna/grid/campaigns/"
 PROFILE = Path(os.environ.get("YD_BROWSER_PROFILE") or Path.home() / ".yandex-direct-skills" / "profile")
@@ -56,6 +59,9 @@ PRESETS = {
     "ad": {**CAMPAIGN, **GROUP, **NETWORK, "Banner": {"Banner": "AdId"}},
 }
 PAGE = 1000
+ROLES = ("button", "link", "menuitem", "tab", "option", "checkbox", "radio", "switch", "combobox", "textbox")
+BLOCKED = []  # что остановила защита за этот запуск
+ADAPT = "Скорее всего, интерфейс изменился. Дойди до цели через look: references/adapt.md"
 
 
 class Stop(Exception):
@@ -99,7 +105,7 @@ def is_mutation(method, url, body=""):
     return not (READ_VERB.search(parts.path) or parts.path.endswith(READ_PATHS))
 
 
-def launch(p, headed, write):
+def launch(p, headed, write, read_paths=()):
     PROFILE.mkdir(parents=True, exist_ok=True, mode=0o700)
     ctx = p.chromium.launch_persistent_context(
         str(PROFILE), channel="chromium", headless=not headed, locale="ru-RU",
@@ -107,7 +113,9 @@ def launch(p, headed, write):
     if not write:
         def guard(route):
             r = route.request
-            if is_mutation(r.method, r.url, (r.post_data_buffer or b"").decode("utf-8", "ignore")):
+            allowed = urlsplit(r.url).path in read_paths and r.method == "POST"
+            if not allowed and is_mutation(r.method, r.url, (r.post_data_buffer or b"").decode("utf-8", "ignore")):
+                BLOCKED.append(r.url)
                 print(f"Заблокировано изменение кабинета (нужен --write): {r.url[:160]}", file=sys.stderr)
                 return route.abort()
             route.continue_()
@@ -123,7 +131,7 @@ def make_goto(page, default_wait):
     def goto(url, wait=default_wait):
         page.goto(url, wait_until="commit", timeout=60000)  # тяжёлые страницы Директа иногда не доходят до load
         page.wait_for_timeout(wait)
-        if "showcaptcha" in page.url:
+        if "captcha" in page.url or any("captcha" in u and "captchapgrd" not in u for u in BLOCKED):
             raise Stop("Яндекс показал капчу. Запусти login: её должен решить человек.", 3)
         if re.search(r"passport\.yandex|sso\.|/auth\b", page.url):
             raise Stop("Сессии нет или она истекла. Запусти login: войти должен человек.", 2)
@@ -139,13 +147,78 @@ def login(p, timeout):
         if not ctx.pages:
             raise Stop("Окно закрыли до завершения входа.", 2)
         page = ctx.pages[-1]
-        if has_session(ctx) and re.match(r"https://direct\.yandex\.", page.url):
+        if has_session(ctx) and re.match(r"https://direct\.yandex\.", page.url) and "captcha" not in page.url:
             page.wait_for_timeout(3000)
             ctx.close()
             return {"loggedIn": True, "profile": str(PROFILE)}
         page.wait_for_timeout(1500)
     ctx.close()
     raise Stop("Время ожидания входа вышло.", 2)
+
+
+def screen(page, find=""):
+    """Экран так, как его видит человек: роли, названия, значения. Не зависит от вёрстки и внутренних запросов."""
+    lines = [x for x in page.locator("body").aria_snapshot().splitlines() if x.strip(" -:") not in ("img", "text", "button", "paragraph")]
+    if find:
+        words = find.lower().split()
+        return "\n".join(x.strip() for x in lines if any(w in x.lower() for w in words)) or f"На экране нет «{find}». Посмотри экран целиком, без --find"
+    over = [el.aria_snapshot() for role in ("dialog", "menu", "listbox") for el in page.get_by_role(role).all() if el.is_visible()]
+    top = ["Открыто поверх экрана:", *over, "", "Весь экран:"] if any(over) else []
+    return "\n".join(top + lines)
+
+
+def element(page, target, roles=ROLES):
+    """Найти элемент по видимому названию: точное совпадение, затем частичное. Несколько подходят: «Название#2»."""
+    name, _, number_ = target.partition("#")
+    index = int(number_) if number_.isdigit() else 0
+    if not index:
+        name = target
+    hits = []
+    for exact in (True, False):
+        hits = [(role, el) for role in roles for el in page.get_by_role(role, name=name, exact=exact).all() if el.is_visible()]
+        if hits:
+            break
+    unique, boxes = [], []
+    for hit in hits:  # кнопка и radio внутри неё — одно и то же место экрана
+        box = hit[1].bounding_box() or {"x": -1, "y": -1, "width": 0, "height": 0}
+        x, y = box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
+        if not any(b["x"] <= x <= b["x"] + b["width"] and b["y"] <= y <= b["y"] + b["height"] for b in boxes):
+            unique.append(hit)
+            boxes.append(box)
+    hits = unique
+    if not hits:
+        hits = [("text", el) for el in page.get_by_text(name, exact=True).all() if el.is_visible()]
+    if not hits:
+        raise Stop(f"На экране нет «{name}». Сейчас видно:\n{screen(page)[:6000]}")
+    if index > len(hits) or (len(hits) > 1 and not index):
+        shown = "\n".join(f"  {name}#{i}: {role} «{(el.inner_text() or el.get_attribute('aria-label') or '')[:80]}» {(el.get_attribute('href') or '')[:120]}" for i, (role, el) in enumerate(hits, 1))
+        raise Stop(f"«{name}» подходит к нескольким элементам, уточни номер:\n{shown}")
+    return hits[index - 1 if index else 0][1]
+
+
+def step(page, goto, text, out):
+    kind, _, value = text.partition(":")
+    if kind == "goto":
+        goto(value)
+    elif kind == "click":
+        element(page, value).click(timeout=15000)
+    elif kind == "hover":
+        element(page, value).hover(timeout=15000)
+    elif kind == "fill":
+        field, _, content = value.partition("=")
+        element(page, field, ("textbox", "combobox", "searchbox", "spinbutton")).fill(content, timeout=15000)
+    elif kind == "press":
+        page.keyboard.press(value)
+    elif kind == "wait":
+        page.wait_for_timeout(int(value))
+    elif kind == "download":
+        with page.expect_download(timeout=120000) as info:
+            element(page, value).click(timeout=15000)
+        info.value.save_as(out or info.value.suggested_filename)
+        print(f"Скачано: {out or info.value.suggested_filename}", file=sys.stderr)
+    else:
+        raise Stop(f"Не знаю шаг «{text}». Есть: goto, click, hover, fill, press, wait, download")
+    page.wait_for_timeout(1500)
 
 
 def capture(page, goto, url, folder):
@@ -202,6 +275,8 @@ def report_state(base, preset, date_from, date_to, goals, campaigns, vat):
 
 def fetch_report(ctx, page, goto, preset, date_from, date_to, goals=(), campaigns=(), vat=False):
     """Берём запрос, который шлёт сам Мастер отчётов, и повторяем его с нужными столбцами, датами и страницами."""
+    if os.environ.get("YD_NO_SHORTCUTS"):
+        raise Stop("Короткий путь отключён переменной YD_NO_SHORTCUTS. Дойди до цели через look: references/adapt.md", 4)
     url = "https://direct.yandex.ru/dna/reports/" + {"query": "library/search-queries", "placement": "library/pages"}.get(preset, "wizard")
     with page.expect_request(lambda r: "operationName=CubeReportFacts" in r.url, timeout=90000) as info:
         goto(url)
@@ -219,7 +294,7 @@ def fetch_report(ctx, page, goto, preset, date_from, date_to, goals=(), campaign
         answer = ctx.request.post(request.url, data=json.dumps(body), headers=headers, timeout=120000).json()
         report = ((answer.get("data") or {}).get("client") or {}).get("cubeQueryReport")
         if not report:
-            raise Stop(f"Мастер отчётов ответил ошибкой: {json.dumps(answer, ensure_ascii=False)[:500]}")
+            raise Stop(f"Мастер отчётов ответил ошибкой: {json.dumps(answer, ensure_ascii=False)[:500]}. {ADAPT}", 4)
         axis = report["axes"][0]["values"]
         part = axis[1] if len(axis) > 1 else []
         for r in part:
@@ -296,7 +371,9 @@ KEYWORD_MASK = "id,ad_group_id,campaign_id,content,status"
 
 
 def entities(ctx, page, goto):
-    """Кампании, группы, объявления и фразы в форме ответов API (данные берём из тех же запросов, что и страница)."""
+    """Загрузчики кампаний, групп, объявлений и фраз в форме ответов API (данные из тех же запросов, что и страница)."""
+    if os.environ.get("YD_NO_SHORTCUTS"):
+        raise Stop("Короткий путь отключён переменной YD_NO_SHORTCUTS. Дойди до цели через look: references/adapt.md", 4)
     with page.expect_request(lambda r: "campaigns:listAndBriefs" in r.url, timeout=90000) as info:
         goto(HOME)
     request = info.value
@@ -307,31 +384,65 @@ def entities(ctx, page, goto):
         rows, body = [], {"select": select, "page_size": 100, "read_mask": mask}
         while True:
             answer = ctx.request.post(f"{base}{service}:list", data=json.dumps(body), headers=headers, timeout=120000).json()
+            if "error" in answer and body["read_mask"] != "*":  # поле из списка переименовали: берём объект целиком
+                body["read_mask"] = "*"
+                continue
             if "error" in answer:
                 raise Stop(f"{service}: {json.dumps(answer['error'], ensure_ascii=False)[:400]}")
+            if service not in answer and not {"next_page_token", "total_size"} & set(answer) and answer:
+                raise Stop(f"{service}: незнакомый ответ с полями {', '.join(answer)}")
             rows += answer.get(service, [])
             if not answer.get("next_page_token"):
                 return rows
             body["page_token"] = answer["next_page_token"]
-    out = {"campaigns": [to_campaign(c) for c in load("campaigns", {}, "*") if c.get("status") != "ARCHIVED"],
-           "adgroups": [], "ads": [], "keywords": []}
     live = "grid_aggregated_status = \"GRID_AGGREGATED_STATUS_NOT_ARCHIVED\""
-    ids = [str(c["Id"]) for c in out["campaigns"]]
-    for i in range(0, len(ids), 20):
-        part = {"campaign_ids": ids[i:i + 20]}
-        out["adgroups"] += [to_group(g) for g in load("ad_groups", {**part, "filter": live}, GROUP_MASK)]
-        out["ads"] += [to_ad(a) for a in load("ads", {**part, "filter": live}, AD_MASK)]
-        out["keywords"] += [to_keyword(k) for k in load("keywords", part, KEYWORD_MASK)]
-    return out
+
+    def many(service, extra, mask, convert):
+        return lambda ids: [convert(r) for i in range(0, len(ids), 20) for r in load(service, {"campaign_ids": ids[i:i + 20], **extra}, mask)]
+    return {"campaigns": lambda _: [to_campaign(c) for c in load("campaigns", {}, "*") if c.get("status") != "ARCHIVED"],
+            "adgroups": many("ad_groups", {"filter": live}, GROUP_MASK, to_group),
+            "ads": many("ads", {"filter": live}, AD_MASK, to_ad),
+            "keywords": many("keywords", {}, KEYWORD_MASK, to_keyword)}
+
+
+def snapshot(ctx, page, goto, folder, o, goals, campaigns):
+    parts, data = Parts(folder), {}
+    try:
+        loaders = entities(ctx, page, goto)
+    except Exception as e:
+        if getattr(e, "code", 1) in (2, 3):
+            raise
+        loaders = {}
+        parts.failed.update(dict.fromkeys(("campaigns", "adgroups", "ads", "keywords"), f"{type(e).__name__}: {e}"[:300]))
+    ids = []
+    for name, load in loaders.items():
+        rows = parts.add(name, lambda: [r for r in load(ids) if not campaigns or str(r["Id"] if name == "campaigns" else r["CampaignId"]) in campaigns])
+        data[name] = rows or []
+        if name == "campaigns":
+            ids = [str(c["Id"]) for c in data[name]]
+    camps = data.get("campaigns") or []
+    if not goals:
+        goals = sorted({str(g) for c in camps for g in c["Browser"]["goals"] + [c["Browser"]["goal_id"] or 0] if g > 100})
+    for preset in ("campaign", "criteria", "query", "placement"):
+        parts.add(preset, lambda: fetch_report(ctx, page, goto, preset, o.date_from, o.date_to, goals, campaigns, o.vat))
+    odd = suspicious(data) + [f"campaigns.{f}" for f in ("strategy_type", "counters") if camps and not any(c["Browser"].get(f) for c in camps)]
+    if data.get("ads") and not any(a["ResponsiveAd"]["Titles"] for a in data["ads"]):
+        odd.append("ads.Titles")
+    return parts.finish(source="browser", date_from=o.date_from, date_to=o.date_to, goals=goals, vat=o.vat, suspicious=odd,
+                        missing=["negative_sets", "bidmodifiers"])  # эти данные страница не отдаёт списком
 
 
 def main():
     a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    a.add_argument("cmd", choices=["login", "status", "text", "shot", "capture", "run", "report", "snapshot"])
+    a.add_argument("cmd", choices=["login", "status", "look", "text", "shot", "capture", "run", "report", "snapshot"])
     a.add_argument("args", nargs="*")
     a.add_argument("--wait", type=int, default=6000, help="пауза после загрузки, мс")
     a.add_argument("--timeout", type=int, default=600, help="ожидание входа, с")
-    a.add_argument("--out", help="файл для text")
+    a.add_argument("--out", help="файл для text, report и скачивания")
+    a.add_argument("--do", action="append", default=[], metavar="ШАГ", help="для look, можно несколько: click:Название, fill:Поле=текст, press:Enter, "
+                   "hover:Название, wait:3000, goto:АДРЕС, download:Название")
+    a.add_argument("--find", default="", help="для look: показать только строки с этими словами")
+    a.add_argument("--read-path", action="append", default=[], metavar="ПУТЬ", help="считать чтением запросы на этот путь, если защита остановила их по ошибке")
     yesterday = dt.date.today() - dt.timedelta(days=1)
     a.add_argument("--from", dest="date_from", default=str(yesterday - dt.timedelta(days=27)))
     a.add_argument("--to", dest="date_to", default=str(yesterday))
@@ -341,13 +452,14 @@ def main():
     a.add_argument("--headed", action="store_true", help="показать окно")
     a.add_argument("--write", action="store_true", help="разрешить изменения в кабинете")
     o = a.parse_args()
-    need = {"text": 1, "shot": 2, "capture": 2, "run": 1, "report": 1, "snapshot": 1}.get(o.cmd, 0)
+    need = {"look": 0, "text": 1, "shot": 2, "capture": 2, "run": 1, "report": 1, "snapshot": 1}.get(o.cmd, 0)
     if len(o.args) < need:
         a.error(f"{o.cmd}: не хватает аргументов")
     if o.cmd == "report" and o.args[0] not in PRESETS:
         a.error(f"отчёты: {', '.join(PRESETS)}")
     goals, campaigns = ([x.strip() for x in v.split(",") if x.strip()] for v in (o.goals, o.campaigns))
     try:
+        from playwright.sync_api import Error as PlaywrightError
         from playwright.sync_api import sync_playwright
     except ImportError:
         raise Stop("Нет Playwright. Установи: python3 -m pip install playwright && python3 -m playwright install chromium")
@@ -355,7 +467,7 @@ def main():
     with sync_playwright() as p:
         if o.cmd == "login":
             return login(p, o.timeout)
-        ctx, page = launch(p, o.headed, o.write)
+        ctx, page = launch(p, o.headed, o.write, o.read_path)
         goto = make_goto(page, o.wait)
         try:
             if o.cmd == "status":
@@ -363,6 +475,14 @@ def main():
                     raise Stop("Сессии нет. Запусти login: войти должен человек.", 2)
                 goto(HOME)
                 return {"loggedIn": True, "url": page.url, "title": page.title()}
+            if o.cmd == "look":
+                goto(o.args[0] if o.args else HOME)
+                for i, text in enumerate(o.do, 1):
+                    try:
+                        step(page, goto, text, o.out)
+                    except PlaywrightError as e:
+                        raise Stop(f"Шаг {i} «{text}» не выполнен: {str(e).splitlines()[0]}. Сейчас видно:\n{screen(page)[:6000]}")
+                return f"{page.title()} · {page.url}\n{screen(page, o.find)}"
             if o.cmd == "text":
                 goto(o.args[0])
                 text = page.evaluate("document.body.innerText")
@@ -377,31 +497,19 @@ def main():
             if o.cmd == "capture":
                 return capture(page, goto, *o.args[:2])
             if o.cmd == "report":
-                text = fetch_report(ctx, page, goto, o.args[0], o.date_from, o.date_to, goals, campaigns, o.vat)
+                try:
+                    text = fetch_report(ctx, page, goto, o.args[0], o.date_from, o.date_to, goals, campaigns, o.vat)
+                except (PlaywrightError, KeyError, IndexError, TypeError, ValueError) as e:
+                    raise Stop(f"Короткий путь к отчёту не сработал ({type(e).__name__}: {str(e)[:200]}). {ADAPT}", 4)
                 if not o.out:
                     return text.rstrip("\n")
                 Path(o.out).write_text(text, encoding="utf-8")
                 return {"file": o.out, "rows": text.count("\n") - 1}
             if o.cmd == "snapshot":
-                folder = Path(o.args[0])
-                prepare(folder)
-                data = entities(ctx, page, goto)
-                if campaigns:
-                    keep = {int(c) for c in campaigns}
-                    data = {name: [r for r in rows if (r["Id"] if name == "campaigns" else r["CampaignId"]) in keep] for name, rows in data.items()}
-                camps = data["campaigns"]
-                for name, rows in data.items():
-                    (folder / f"{name}.json").write_text(json.dumps(rows, ensure_ascii=False, indent=1), encoding="utf-8")
-                counts = {name: len(rows) for name, rows in data.items()}
-                if not goals:
-                    goals = sorted({str(g) for c in camps for g in c["Browser"]["goals"] + [c["Browser"]["goal_id"] or 0] if g > 100})
-                for preset in ("campaign", "criteria", "query", "placement"):
-                    text = fetch_report(ctx, page, goto, preset, o.date_from, o.date_to, goals, campaigns, o.vat)
-                    (folder / "reports" / f"{preset}.tsv").write_text(text, encoding="utf-8")
-                    counts[f"report_{preset}"] = text.count("\n") - 1
-                meta = {"source": "browser", "date_from": o.date_from, "date_to": o.date_to, "goals": goals, "vat": o.vat, "counts": counts,
-                        "missing": ["negative_sets", "bidmodifiers"]}  # эти данные страница не отдаёт списком
-                (folder / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8")
+                meta = snapshot(ctx, page, goto, o.args[0], o, goals, campaigns)
+                if meta["failed"]:
+                    print(json.dumps(meta, ensure_ascii=False, indent=1))
+                    raise Stop(ADAPT, 4)
                 return meta
             spec = importlib.util.spec_from_file_location("user_script", o.args[0])
             module = importlib.util.module_from_spec(spec)

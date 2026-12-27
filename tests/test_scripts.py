@@ -18,14 +18,34 @@ os.environ.update(YD_TOKEN="test", YD_RETRY_DELAY="0")
 import audit  # noqa: E402
 import browser  # noqa: E402
 import calc  # noqa: E402
+import facts  # noqa: E402
 import lint_ads  # noqa: E402
 import phrases  # noqa: E402
 import stats  # noqa: E402
 import yd  # noqa: E402
 
 
+# Директ будущего: у кампаний пропало поле StatusPayment, у отчётов BounceRate
+WSDL = """<w:definitions xmlns:w="http://schemas.xmlsoap.org/wsdl/" xmlns:x="http://www.w3.org/2001/XMLSchema"><w:types><x:schema>
+<x:simpleType name="CampaignFieldEnum"><x:restriction>%s</x:restriction></x:simpleType>
+<x:element name="GetRequest"><x:complexType><x:sequence><x:element name="FieldNames" type="ns:CampaignFieldEnum" minOccurs="1" maxOccurs="unbounded"/>
+</x:sequence></x:complexType></x:element></x:schema></w:types>
+<w:portType><w:operation name="get"/><w:operation name="launch"/></w:portType></w:definitions>""" % "".join(
+    f'<x:enumeration value="{v}"/>' for v in ("Id", "Name", "State", "Type"))
+REPORTS_XSD = """<x:schema xmlns:x="http://www.w3.org/2001/XMLSchema"><x:element name="ReportDefinition"><x:complexType><x:sequence>
+<x:element name="FieldNames" type="r:FieldEnum"/></x:sequence></x:complexType></x:element>
+<x:simpleType name="FieldEnum"><x:restriction>%s</x:restriction></x:simpleType></x:schema>""" % "".join(f'<x:enumeration value="{v}"/>' for v in (
+    "Date CampaignId CampaignName AdGroupId AdGroupName AdNetworkType CriterionType Criterion TargetingCategory MatchType Query Placement "
+    "Impressions Clicks Cost Ctr AvgCpc Conversions").split())
+
+
 class FakeApi(BaseHTTPRequestHandler):
     calls, reports = [], 0
+
+    def do_GET(self):
+        name = self.path.rsplit("/", 1)[1]
+        body = {"campaigns?wsdl": WSDL, "reports.xsd": REPORTS_XSD, "general.xsd": '<x:schema xmlns:x="http://www.w3.org/2001/XMLSchema"/>'}.get(name)
+        self.reply(200 if body else 404, body or "")
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -124,6 +144,31 @@ class Api(unittest.TestCase):
             yd.token()
         self.assertNotIn("SECRET", str(e.exception))
 
+    def test_live_schema(self):
+        self.assertEqual(yd.describe_type("campaigns")["methods"], ["get", "launch"])
+        self.assertIn("Id | Name | State | Type", yd.describe_type("campaigns", "get")["get"]["FieldNames"])
+        with self.assertRaisesRegex(yd.ApiError, "launch"):  # ошибка подсказывает, что есть на самом деле
+            yd.describe_type("campaigns", "add")
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            params, dropped = yd.fit("campaigns", {"FieldNames": ["Id", "StatusPayment"], "TextCampaignFieldNames": ["Settings"]})
+            names = yd.report_body("campaign", "2026-12-01", "2026-12-07")["params"]["FieldNames"]
+        self.assertEqual(params, {"FieldNames": ["Id"]})
+        self.assertEqual(dropped, ["campaigns.FieldNames.StatusPayment", "campaigns.TextCampaignFieldNames.Settings"])
+        self.assertIn("StatusPayment", err.getvalue())
+        self.assertNotIn("BounceRate", names)
+        with patch.object(yd, "PRESETS", {"x": ("CUSTOM_REPORT", ["Gone"])}), contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaisesRegex(yd.ApiError, "adapt.md"):
+                yd.report_body("x", "2026-12-01", "2026-12-07")
+
+    def test_snapshot_survives_a_broken_part(self):
+        real = yd.get_all
+        broken = lambda service, *a: (_ for _ in ()).throw(KeyError("AdGroups")) if service == "adgroups" else real(service, *a)
+        with tempfile.TemporaryDirectory() as d, patch.object(yd, "get_all", broken), contextlib.redirect_stderr(io.StringIO()):
+            meta = yd.snapshot(d, 7, [1])
+            self.assertEqual(list(meta["failed"]), ["adgroups"])
+            self.assertEqual(meta["counts"]["campaigns"], 24)
+            self.assertTrue(any("adgroups: не выгружено" in x for x in audit.audit(d)["not_checked"]))
+
     def test_partial_write_error_is_reported(self):
         with self.assertRaisesRegex(yd.ApiError, r"AddResults\[1\]: 5005"):
             self.run_cli("call", "ads", "add", "{}", "--write")
@@ -177,6 +222,36 @@ class Guard(unittest.TestCase):
         ]:
             self.assertTrue(browser.is_mutation(method, url, body), (url, body))
 
+
+    def test_acts_by_visible_names(self):
+        try:
+            from playwright.sync_api import sync_playwright
+        except ImportError:
+            self.skipTest("нет Playwright")
+        html = """<nav><button onclick="document.querySelector('main').hidden=false">Аналитика</button></nav><main hidden>
+        <label>Фраза <input></label><button>Период <input type=radio aria-label="Период"></button><a href="#1">Отчёт</a> <a href="#2">Отчёт</a>
+        <a download="q.csv" href="data:text/csv,a">Выгрузить</a></main>"""
+        with tempfile.TemporaryDirectory() as d, sync_playwright() as p, contextlib.redirect_stderr(io.StringIO()):
+            b = p.chromium.launch(channel="chromium")
+            page = b.new_page()
+            page.set_content(html)
+            self.assertNotIn("Выгрузить", browser.screen(page))
+            for text in ("click:Аналитика", "fill:Фраза=окна", "click:Период", "click:Отчёт#2", "download:Выгрузить"):
+                browser.step(page, None, text, f"{d}/q.csv")
+            self.assertTrue(page.url.endswith("#2"))
+            self.assertIn("окна", browser.screen(page, "фраза"))
+            self.assertEqual(Path(d, "q.csv").read_text(), "a")
+            with self.assertRaisesRegex(browser.Stop, "(?s)нескольким.*#1.*#2"):
+                browser.step(page, None, "click:Отчёт", None)
+            with self.assertRaisesRegex(browser.Stop, "(?s)нет «Статистика».*Аналитика"):  # раздел переименовали: видно, что есть вместо него
+                browser.step(page, None, "click:Статистика", None)
+            b.close()
+
+    def test_broken_shortcut_points_to_the_general_way(self):
+        with patch.dict(os.environ, YD_NO_SHORTCUTS="1"), self.assertRaises(browser.Stop) as e:
+            browser.fetch_report(None, None, None, "query", "2026-12-01", "2026-12-07")
+        self.assertEqual(e.exception.code, 4)
+        self.assertIn("adapt.md", str(e.exception))
 
     def test_real_browser_blocks(self):
         try:
@@ -296,6 +371,34 @@ class Numbers(unittest.TestCase):
         self.assertEqual(change, {"всего": "×4.00", "из-за цены клика": "×2.00", "из-за конверсии": "×2.00"})
         stats.compare([row("а", 0, 1)], [row("а", 90000, 1)], ["CampaignName"])
 
+    def test_unknown_columns(self):
+        with tempfile.TemporaryDirectory() as d, patch.dict(stats.MAP, {"Траты": "Cost", "Что искали": "Query", "Нажатия": "Clicks"}):
+            f = Path(d) / "r.csv"
+            f.write_text("Что искали;Нажатия;Показы;Траты\nокна;2;9;30,5\n", encoding="utf-8")
+            self.assertEqual(stats.load(f), [{"Query": "окна", "Clicks": 2.0, "Impressions": 9.0, "Cost": 30.5}])
+
+    def test_facts_follow_the_help(self):
+        self.assertEqual(facts.find("до {} заголовков", "Добавьте **до&nbsp;9** заголовков"), 9)
+        self.assertEqual(facts.find("символов — {} без", "символов — 25 000 без учета"), 25000)
+        self.assertEqual(facts.find("до {} быстрых ссылок", "до восьми быстрых ссылок"), 8)
+        self.assertIsNone(facts.find("до {} заголовков", "сколько угодно заголовков"))
+        pages = lambda page: " ".join(f["quote"].replace("{}", "9" if k == "titles" else str(f["value"])) + " ." for k, f in facts.FACTS.items() if f["page"] == page)
+        result = facts.check(pages)
+        self.assertEqual((list(result["changed"]), result["changed"]["titles"]["now"]), (["titles"], 9))
+        with tempfile.TemporaryDirectory() as d, patch.object(facts, "OWN", Path(d) / "x" / "facts.json"):
+            facts.save({"titles": 9})
+            self.assertEqual((facts.values()["titles"], facts.values()["texts"]), (9, 3))
+
+    def test_audit_from_reports_only(self):
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "reports").mkdir()
+            (Path(d) / "reports/campaign.tsv").write_text(
+                "CampaignId\tCampaignName\tImpressions\tClicks\tCost\tConversions\n1\tА\t900\t300\t900\t30\n2\tБ\t900\t300\t900\t0\n", encoding="utf-8")
+            result = audit.audit(d)
+        self.assertEqual((result["active_campaigns"], result["totals"]["CPA"]), (2, 60.0))
+        self.assertIn("«Б»: расход без конверсий", [f["title"] for f in result["findings"]])
+        self.assertTrue(any("только из отчётов" in x for x in result["not_checked"]))
+
     def test_calc(self):
         self.assertEqual(calc.sample(3, 20)["кликов_на_вариант"], 13911)
         self.assertEqual(calc.ab(1000, 0, 1000, 50)["вывод"], "разница значима")
@@ -376,6 +479,8 @@ class Skills(unittest.TestCase):
             text = path.read_text(encoding="utf-8")
             head = text.split("---")[1]
             self.assertIn(f"name: {path.parent.name}\n", head, path)
+            # без кавычек двоеточие в описании ломает строгий YAML, и установщики молча пропускают скилл
+            json.loads(__import__("re").search(r"^description: (.*)$", head, __import__("re").M).group(1))
             self.assertLess(len(head.split("description:")[1].strip()), 1024, path)
             self.assertLess(text.count("\n"), 500, path)
             for link in __import__("re").findall(r"`((?:\.\./[\w-]+/|references/|scripts/)[\w./-]+\.(?:md|py))", text):

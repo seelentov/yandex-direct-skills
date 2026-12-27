@@ -14,6 +14,10 @@ import re
 import sys
 from pathlib import Path
 
+import facts
+
+LIMIT = facts.values()
+
 STOP = set("""а без более бы был была были было быть в вам вас ведь весь вместо во вот все всего всех вы где да для до его
 ее если есть еще же за здесь и из или им их к как ко когда кто ли либо мне может мы на над надо наш не него нее нет ни них но ну о об
 однако он она они оно от очень по под при про с со так также такой там те тем то того тоже той только том ты у уже хотя чего
@@ -176,12 +180,12 @@ def clean(phrases, negatives=False):
         if not text:
             continue
         p = parse(text)
-        if p["count"] > 7:
-            problems.append({"phrase": text, "problem": f"{p['count']} слов, максимум 7"})
+        if p["count"] > LIMIT["keyword_words"]:
+            problems.append({"phrase": text, "problem": f"{p['count']} слов, максимум {LIMIT['keyword_words']}"})
         if text.count('"') % 2 or text.count("[") != text.count("]") or text.count("(") != text.count(")"):
             problems.append({"phrase": text, "problem": "непарные операторы"})
-        if any(len(w["form"]) > 35 for w in p["words"]):
-            problems.append({"phrase": text, "problem": "слово длиннее 35 символов"})
+        if any(len(w["form"]) > LIMIT["keyword_word_chars"] for w in p["words"]):
+            problems.append({"phrase": text, "problem": f"слово длиннее {LIMIT['keyword_word_chars']} символов"})
         if p["words"] and all(w["form"] in STOP and not w["op"] for w in p["words"]):
             problems.append({"phrase": text, "problem": "только стоп-слова без «+» или «!»"})
         key = text if re.search(r"[\[(]", text) else identity(p, heads)  # внутри скобок порядок важен
@@ -193,9 +197,9 @@ def clean(phrases, negatives=False):
     chars = sum(len(re.sub(r"\s", "", t)) for t in keep)
     out = {"kept": keep, "problems": problems, "count": len(keep), "chars_without_spaces": chars}
     if negatives:
-        out["fits"] = {"группа или набор (4096)": chars <= 4096, "кампания (20000)": chars <= 20000}
-    elif len(keep) > 200:
-        problems.append({"phrase": "", "problem": f"{len(keep)} фраз, в группу помещается 200"})
+        out["fits"] = {f"{where} ({LIMIT[key]})": chars <= LIMIT[key] for where, key in (("группа или набор", "negatives_group_chars"), ("кампания", "negatives_campaign_chars"))}
+    elif len(keep) > LIMIT["keywords_per_group"]:
+        problems.append({"phrase": "", "problem": f"{len(keep)} фраз, в группу помещается {LIMIT['keywords_per_group']}"})
     return out
 
 

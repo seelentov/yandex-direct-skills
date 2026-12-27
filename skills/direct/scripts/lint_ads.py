@@ -6,7 +6,7 @@
   lint_ads.py --snapshot DIR    объявления из снимка кабинета
 
 error: Директ не примет. warning: риск отказа модерации или потери показов. hint: можно усилить.
-Лимиты: https://yandex.ru/support/direct/ru/unified-performance-campaign/create-comb-ad
+Лимиты берутся из facts.json; сверить со справкой: facts.py check
 """
 import argparse
 import json
@@ -15,7 +15,10 @@ import sys
 from pathlib import Path
 from urllib.parse import urlsplit
 
+import facts
 from phrases import STOP, families, related
+
+LIMIT = facts.values()
 
 EMOJI = re.compile("[\U0001F000-\U0001FAFF\u2600-\u27BF\uFE0F]")
 PHONE = re.compile(r"(?<!\d)(?:\+7|8)[\s(-]*\d{3}[\s)-]*\d{3}[\s-]*\d{2}[\s-]*\d{2}(?!\d)")
@@ -36,7 +39,8 @@ def lint(ad):
         out.append({"level": level, "field": field, "message": message})
     titles, texts = ad.get("titles") or [], ad.get("texts") or []
     links, callouts = ad.get("sitelinks") or [], ad.get("callouts") or []
-    for name, rows, limit, longest, maximum in (("заголовок", titles, 56, 22, 7), ("текст", texts, 81, 23, 3)):
+    for name, rows, limit, longest, maximum in (("заголовок", titles, LIMIT["title_chars"], LIMIT["title_word"], LIMIT["titles"]),
+                                              ("текст", texts, LIMIT["text_chars"], LIMIT["text_word"], LIMIT["texts"])):
         if not rows:
             add("error", name, "нет ни одного варианта")
         if len(rows) > maximum:
@@ -44,8 +48,8 @@ def lint(ad):
         seen, heads = {}, families(w for text in rows for w in words(text.lower()))
         for i, text in enumerate(rows, 1):
             field = f"{name} {i}"
-            # в тексте до 15 знаков препинания не входят в лимит 81
-            length = len(text) - min(15, len(PUNCT.findall(text))) if name == "текст" else len(text)
+            # в тексте часть знаков препинания не входит в лимит символов
+            length = len(text) - min(LIMIT["text_punctuation"], len(PUNCT.findall(text))) if name == "текст" else len(text)
             if length > limit:
                 add("error", field, f"{length} символов, максимум {limit}: «{text}»")
             for w in words(text):
@@ -65,16 +69,16 @@ def lint(ad):
             if key in seen:
                 add("warning", field, f"почти повторяет вариант {seen[key]}: комбинаторике нечего выбирать")
             seen.setdefault(key, i)
-    if len(links) > 8:
-        add("error", "быстрые ссылки", f"{len(links)} штук, максимум 8")
+    if len(links) > LIMIT["sitelinks"]:
+        add("error", "быстрые ссылки", f"{len(links)} штук, максимум {LIMIT['sitelinks']}")
     domain = (urlsplit(ad.get("href") or "").hostname or "").lower().replace("www.", "")
     names, hrefs = set(), set()
     for i, link in enumerate(links, 1):
         field, title, desc = f"быстрая ссылка {i}", link.get("title", ""), link.get("description") or ""
-        if not title or len(title) > 30:
-            add("error", field, f"название {len(title)} символов, нужно от 1 до 30")
-        if len(desc) > 60:
-            add("error", field, f"описание {len(desc)} символов, максимум 60")
+        if not title or len(title) > LIMIT["sitelink_title"]:
+            add("error", field, f"название {len(title)} символов, нужно от 1 до {LIMIT['sitelink_title']}")
+        if len(desc) > LIMIT["sitelink_description"]:
+            add("error", field, f"описание {len(desc)} символов, максимум {LIMIT['sitelink_description']}")
         if re.search(r"[!?\[\]\n]", title + desc) or EMOJI.search(title + desc):
             add("error", field, "с 13.11.2026 запрещены ! ? [ ], перенос строки и эмодзи")
         if title.lower() in names or link.get("href") in hrefs:
@@ -86,20 +90,20 @@ def lint(ad):
             add("warning", field, f"домен {host} отличается от {domain}: можно только соцсети и Маркет")
         if not desc:
             add("hint", field, "нет описания: с ним объявление занимает больше места")
-    if len(callouts) > 50:
-        add("error", "уточнения", f"{len(callouts)} штук, максимум 50")
+    if len(callouts) > LIMIT["callouts"]:
+        add("error", "уточнения", f"{len(callouts)} штук, максимум {LIMIT['callouts']}")
     for c in callouts:
-        if len(c) > 25:
-            add("error", "уточнения", f"«{c}»: {len(c)} символов, максимум 25")
+        if len(c) > LIMIT["callout_chars"]:
+            add("error", "уточнения", f"«{c}»: {len(c)} символов, максимум {LIMIT['callout_chars']}")
     path = ad.get("display_path") or ""
-    if len(path) > 20 or re.search(r"[^\w№/%#-]", path) or "_" in path:
-        add("error", "отображаемая ссылка", "до 20 символов: буквы, цифры, - № / % #")
+    if len(path) > LIMIT["display_path"] or re.search(r"[^\w№/%#-]", path) or "_" in path:
+        add("error", "отображаемая ссылка", f"до {LIMIT['display_path']} символов: буквы, цифры, - № / % #")
     if ad.get("href") and not ad["href"].startswith(("http://", "https://")):
         add("error", "ссылка", "нужен полный адрес с https://")
     if titles and len(titles) < 5 and not ad.get("legacy"):
-        add("hint", "заголовок", f"{len(titles)} из 7: чем больше разных вариантов, тем больше сочетаний проверит Директ")
-    if texts and len(texts) < 3 and not ad.get("legacy"):
-        add("hint", "текст", f"{len(texts)} из 3")
+        add("hint", "заголовок", f"{len(titles)} из {LIMIT['titles']}: чем больше разных вариантов, тем больше сочетаний проверит Директ")
+    if texts and len(texts) < LIMIT["texts"] and not ad.get("legacy"):
+        add("hint", "текст", f"{len(texts)} из {LIMIT['texts']}")
     keys = {w for k in ad.get("keywords") or [] for w in words(k.lower()) if w not in STOP}
     if keys and not any(related(k, w) for k in keys for t in titles for w in words(t.lower())):
         add("warning", "заголовок", "ни в одном заголовке нет слов из ключевых фраз группы")

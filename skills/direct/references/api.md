@@ -1,10 +1,10 @@
 # API Директа: что нужно знать до первого запроса
 
-Официальная документация: https://yandex.ru/dev/direct/doc/ru/ (версия с `.md` отдаёт markdown).
+**Имена полей и значений бери из живой схемы:** `yd.py describe СЕРВИС [МЕТОД или ТИП]`, токен не нужен. Ниже только то, чего схема не расскажет: ограничения и ловушки. Официальная документация: https://yandex.ru/dev/direct/doc/ru/ (версия с `.md` отдаёт markdown).
 
 ## Версии
 
-- `v501` видит Единые перфоманс-кампании (ЕПК) целиком. `v5` показывает их как `TEXT_CAMPAIGN` без блока `UnifiedCampaign`. Скрипт по умолчанию ходит в `v501`.
+- `v501` видит Единые перфоманс-кампании (ЕПК) целиком. `v5` показывает их как `TEXT_CAMPAIGN` без блока `UnifiedCampaign`. Скрипт по умолчанию ходит в `v501`, другую версию задай через `YD_API_VERSION`.
 - Кампаний Мастера нет в `campaigns.get`, но их расход попадает в отчёты. Поэтому сумма отчёта может быть больше суммы по видимым кампаниям.
 
 ## Вызовы
@@ -26,7 +26,7 @@ python3 scripts/yd.py report query --from 2026-12-01 --to 2026-12-14 --goals 111
 
 ## Отчёт по запросам
 
-`SEARCH_QUERY_PERFORMANCE_REPORT` строится только в очереди. Несовместим с `AdNetworkType`, `Device`, `Slot`, `Age`, `Gender`. Для них есть пресеты `device`, `demography`, `campaign`.
+`SEARCH_QUERY_PERFORMANCE_REPORT` строится только в очереди. Несовместим с `AdNetworkType`, `Device`, `Slot`, `Age`, `Gender`. Для них есть пресеты `device`, `demography`, `campaign`. Свой срез: `yd.py report custom --fields CampaignName,Slot`, список столбцов даёт `yd.py describe reports FieldEnum`.
 
 Столбец `Conversions` без целей суммирует все цели счётчика. С `Goals` приходят `Conversions_<цель>_<модель>`, `stats.py` их складывает. Один визит может достичь нескольких целей, тогда сумма больше числа клиентов, а CPA занижен. Для решений по CPA бери одну цель или цели, которые не пересекаются.
 
@@ -40,11 +40,11 @@ python3 scripts/yd.py report query --from 2026-12-01 --to 2026-12-14 --goals 111
 - Запрос на запись после таймаута скрипт не повторяет: сначала проверь, не создался ли объект.
 - `sitelinks.get`: не сочетай `"Sitelinks"` в `FieldNames` с `SitelinkFieldNames` (ошибка 4004).
 - Состояние `ON` не означает, что показы идут. Смотри показы в отчёте.
-- `adgroups.add` сам создаёт в группе фразу `---autotargeting`. На Поиске она включена со всеми категориями, в кампании только на РСЯ выключена. После создания группы найди её через `keywords.get` и до запуска задай категории в `keywords.update`: `"AutotargetingSettings":{"Categories":{"Exact":"YES","Narrow":"YES","Alternative":"NO","Accessory":"NO","Broader":"NO"}}`. Старое поле `AutotargetingCategories` вместе с ним не передавай.
+- `adgroups.add` сам создаёт в группе фразу `---autotargeting`. На Поиске она включена со всеми категориями, в кампании только на РСЯ выключена. После создания группы найди её через `keywords.get` и до запуска задай категории в `keywords.update` (сейчас это `AutotargetingSettings.Categories`, проверь через `describe keywords KeywordUpdateItem`). Старое и новое поле категорий вместе не передавай.
 - Новое объявление на Поиске и в РСЯ создаётся как `ResponsiveAd` (комбинаторное).
 
 ## Создание кампании
 
 Порядок: `campaigns.add` → `adgroups.add` → `keywords.add` → `sitelinks.add`, `adextensions.add`, `adimages.add` → `ads.add` → (после согласия) `ads.moderate`.
 
-Собери JSON по странице метода, например https://yandex.ru/dev/direct/doc/ru/campaigns/add-unified-campaign. Поставь `StartDate` не раньше даты, которую назвал пользователь. Имена полей и значений сверяй со страницей: перечисления обновляются чаще этого файла.
+Собери JSON по живой схеме (`yd.py describe campaigns CampaignAddItem`) и странице метода, например https://yandex.ru/dev/direct/doc/ru/campaigns/add-unified-campaign. Поставь `StartDate` не раньше даты, которую назвал пользователь. Без `--write` скрипт только напечатает запрос: покажи его пользователю.

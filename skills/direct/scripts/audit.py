@@ -13,6 +13,7 @@ import re
 import sys
 from pathlib import Path
 
+import facts as rules
 import phrases
 import stats
 from lint_ads import from_snapshot, lint
@@ -20,6 +21,7 @@ from lint_ads import from_snapshot, lint
 HELP = "https://yandex.ru/support/direct/ru/"
 LEVELS = ["высокий", "средний", "низкий"]
 MICRO = 1e6
+LIMIT = rules.values()
 
 
 def load(folder, name):
@@ -30,12 +32,12 @@ def load(folder, name):
 def facts(c):
     """Один вид для кампании из API и из браузера."""
     b = c.get("Browser")
-    if b:
-        p = b["platforms"]
-        return {"search": bool(p.get("search")), "network": bool(p.get("network") or p.get("context")), "type": b["strategy"],
-                "conversions": "CONVERS" in (b["strategy"] or "") or bool(b["goal_id"]), "pay_for_conversion": b["pay_for_conversion"],
-                "budget": b["week_budget"], "target": b["target"], "goals": b["goals"] + ([b["goal_id"]] if b["goal_id"] else []),
-                "counters": b["counters"], "restarted": (b["strategy_restarted"] or "")[:10]}
+    if b:  # заполнены могут быть не все поля: снимок бывает собран вручную (references/data.md)
+        p, goal, kind = b.get("platforms") or {}, b.get("goal_id"), b.get("strategy") or ""
+        return {"search": bool(p.get("search")), "network": bool(p.get("network") or p.get("context")), "type": kind,
+                "conversions": "CONVERS" in kind or bool(goal), "pay_for_conversion": bool(b.get("pay_for_conversion")),
+                "budget": b.get("week_budget"), "target": b.get("target"), "goals": (b.get("goals") or []) + ([goal] if goal else []),
+                "counters": b.get("counters", ["?"]), "restarted": (b.get("strategy_restarted") or "")[:10]}
     inner = next((c[k] for k in ("UnifiedCampaign", "TextCampaign") if c.get(k)), None)
     if inner is None:
         return None  # смарт, медийные и другие типы: их настроек в снимке нет
@@ -64,8 +66,13 @@ def audit(folder, target_cpa=None):
     folder = Path(folder)
     meta = load(folder, "meta") or {}
     camps = load(folder, "campaigns")
-    if camps is None:
-        raise ValueError(f"{folder}: нет campaigns.json, сначала сделай снимок (yd.py snapshot или browser.py snapshot)")
+    by_hand = camps is None
+    if by_hand:  # есть только отчёты: кампании с показами считаем включёнными, настроек не знаем
+        path = folder / "reports" / "campaign.tsv"
+        if not path.exists():
+            raise ValueError(f"{folder}: нет ни campaigns.json, ни reports/campaign.tsv. Что нужно для аудита: references/data.md")
+        camps = [{"Id": int(r["CampaignId"]), "Name": r["CampaignName"], "State": "ON" if r["Impressions"] else "OFF"}
+                 for r in stats.group([r for r in stats.load(path) if r["CampaignId"].isdigit()], ["CampaignId", "CampaignName"])]
     groups, ads, keywords = (load(folder, n) or [] for n in ("adgroups", "ads", "keywords"))
     found, skipped, attention = [], [], []
 
@@ -93,8 +100,16 @@ def audit(folder, target_cpa=None):
     money = {c.get("Currency") for c in camps} - {None, "RUB"}
     if money:
         attention.append(f"валюта кабинета {', '.join(sorted(money))}: знак ₽ в отчёте условный, рублёвые минимумы не применяй")
+    for part, reason in (meta.get("failed") or {}).items():
+        skipped.append(f"{part}: не выгружено ({reason[:120]})")
+    if meta.get("suspicious"):
+        attention.append(f"поля пусты у всех объектов: {', '.join(meta['suspicious'])}. Похоже, Директ изменил формат: сверь с экраном, проверкам по ним не верь")
+    if camps and not on:
+        attention.append("ни одной включённой кампании. Если на экране они есть, изменился формат данных")
     odd = [c["Name"] for c in on if info[c["Id"]] is None]
-    if odd:
+    if by_hand:
+        skipped.append("настройки кампаний: снимок собран только из отчётов")
+    elif odd:
         skipped.append(f"настройки кампаний других типов: {', '.join(odd)}")
     by_campaign = {int(r["CampaignId"]): r for r in stats.group(report("campaign"), ["CampaignId"])}
     zero = {"Cost": 0, "Clicks": 0, "Conversions": 0, "Impressions": 0, "CPA": None}
@@ -128,14 +143,14 @@ def audit(folder, target_cpa=None):
         if started and meta.get("date_to"):
             age = min(weeks, max(1, (dt.date.fromisoformat(meta["date_to"]) - dt.date.fromisoformat(started)).days + 1) / 7)
         per_week = r["Conversions"] / max(age, 1)
-        if f["conversions"] and by_campaign and per_week < 10:
+        if f["conversions"] and by_campaign and per_week < LIMIT["weekly_conversions"]:
             add("средний", "стратегия", f"{title}: стратегии не хватает конверсий для обучения",
-                f"около {per_week:.1f} конверсии в неделю, рекомендация Директа от 10",
+                f"около {per_week:.1f} конверсии в неделю, рекомендация Директа от {LIMIT['weekly_conversions']}",
                 "Объединить кампании в пакетную стратегию или временно оптимизироваться по более частой цели", "troubleshooting/conversions", [c["Id"]])
-        if f["budget"] and f["pay_for_conversion"] and f["target"] and f["target"]["value"] and f["budget"] < 10 * f["target"]["value"]:
-            add("высокий", "стратегия", f"{title}: бюджет меньше рекомендуемых 10 цен конверсии",
+        if f["budget"] and f["pay_for_conversion"] and f["target"] and f["target"]["value"] and f["budget"] < LIMIT["budget_in_cpa"] * f["target"]["value"]:
+            add("высокий", "стратегия", f"{title}: бюджет меньше рекомендуемых {LIMIT['budget_in_cpa']} цен конверсии",
                 f"недельный бюджет {f['budget']:.0f} ₽, цена конверсии {f['target']['value']:.0f} ₽",
-                f"Поднять бюджет до {10 * f['target']['value']:.0f} ₽ или выбрать цель дешевле", "strategies/average-cpa-conversions", [c["Id"]])
+                f"Поднять бюджет до {LIMIT['budget_in_cpa'] * f['target']['value']:.0f} ₽ или выбрать цель дешевле", "strategies/average-cpa-conversions", [c["Id"]])
         spend = r["Cost"] / max(age, 1)
         if f["budget"] and spend >= 0.9 * f["budget"]:
             add("низкий", "бюджет", f"{title}: бюджет расходуется почти полностью", f"≈{spend:.0f} ₽ в неделю из {f['budget']:.0f} ₽",
@@ -175,7 +190,7 @@ def audit(folder, target_cpa=None):
     if few:
         add("средний", "объявления", "Комбинаторные объявления заполнены не полностью",
             f"неполный набор заголовков у {len(few.get('заголовок', ()))}, текстов у {len(few.get('текст', ()))} из {len(live_ads)} объявлений",
-            "Дописать до 7 разных заголовков и 3 текстов (direct-ads)", "unified-performance-campaign/create-comb-ad", sorted(set().union(*few.values())))
+            f"Дописать до {LIMIT['titles']} разных заголовков и {LIMIT['texts']} текстов (direct-ads)", "unified-performance-campaign/create-comb-ad", sorted(set().union(*few.values())))
     for (level, field, message), where in issues.items():
         if level != "hint":
             add("средний" if level == "error" else "низкий", "объявления", f"{field}: {message.strip(' :')}", f"{len(where)} объявлений",
@@ -183,7 +198,7 @@ def audit(folder, target_cpa=None):
     bare = [a["Id"] for a in live_ads if a.get("ResponsiveAd") and not (phrases.items(a["ResponsiveAd"]["AdImages"]) if isinstance(
         a["ResponsiveAd"].get("AdImages"), dict) else a["ResponsiveAd"].get("AdImages"))]
     if bare:
-        add("низкий", "объявления", "Объявления без изображений", f"{len(bare)} из {len(live_ads)}", "Добавить до 5 изображений; для РСЯ это обязательно на практике",
+        add("низкий", "объявления", "Объявления без изображений", f"{len(bare)} из {len(live_ads)}", f"Добавить до {LIMIT['images']} изображений; для РСЯ это обязательно на практике",
             "efficiency/images", bare)
     tracked = {g["Id"] for g in groups if g.get("TrackingParams")} | {c["Id"] for c in camps if (c.get("UnifiedCampaign") or c.get("TextCampaign") or {}).get("TrackingParams")}
     href = lambda a: (a.get("ResponsiveAd") or a.get("TextAd") or {}).get("Href") or ""

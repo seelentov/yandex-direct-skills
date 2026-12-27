@@ -6,6 +6,8 @@
   stats.py ngrams QUERY_FILE [--n 1|2|3]         какие слова в запросах тратят деньги без конверсий
   stats.py compare BEFORE AFTER [--by ...]       что изменилось и за счёт чего вырос CPA: цена клика или конверсия
 
+Если столбцы названы непривычно: --map "Траты=Cost" --map "Запрос пользователя=Query".
+
 Вывод о «сливе» строится на вероятности: если при обычном CR той же кампании получить 0 конверсий на стольких
 кликах можно лишь с шансом до 5%, строка получает evidence «достаточно», иначе «мало данных». В кампаниях, где
 меньше 5 конверсий, CR неизвестен: там надо разбираться с кампанией, а не со словами.
@@ -31,6 +33,9 @@ ALIASES = {
 }
 
 
+MAP = {}  # соответствия столбцов от пользователя, --map
+
+
 def num(value):
     text = re.sub(r"[\s\u00a0\u202f]", "", str(value if value is not None else "")).strip("\"'")
     text = re.sub(r"(?<=\d)(%|[^\d\w.,-]|[^\W\d_]{1,4}\.?)$", "", text)  # знак валюты, «руб.», %
@@ -46,6 +51,8 @@ def num(value):
 
 def column(name):
     clean = re.sub(r"\s+", " ", name.replace("\ufeff", "").strip().strip('"'))
+    if clean in MAP:
+        return MAP[clean]
     if clean.startswith("Conversions"):
         return "Conversions"  # Conversions_<цель>_<модель>: столбцы по целям складываются
     key = re.sub(r"\s*[,(].*$|\s*₽$", "", clean.lower()).strip()  # «Расход, ₽», «Расход (руб.)», «Расход, $»
@@ -68,10 +75,10 @@ def load(path):
         if "Clicks" in names:
             break
     else:
-        raise ValueError(f"{path}: не нашёл строку заголовков со столбцом Clicks или «Клики»")
+        raise ValueError(f"{path}: не нашёл заголовков со столбцом «Клики». Первая строка: {rows[0][:200] if rows else 'пусто'}. Задай соответствие: --map \"Имя в файле=Clicks\"")
     absent = [m for m in ("Cost", "Impressions") if m not in names]
     if absent:
-        raise ValueError(f"{path}: нет столбцов {', '.join(absent)} (расход и показы); есть: {', '.join(names)}")
+        raise ValueError(f"{path}: нет столбцов {', '.join(absent)} (расход и показы); есть: {', '.join(names)}. Задай соответствие: --map \"Имя в файле=Cost\"")
     out, broken = [], 0
     for cells in csv.reader(io.StringIO("\n".join(rows[i + 1:])), delimiter=sep, quoting=quoting):
         texts = [c.strip().lower() for c, name in zip(cells, names) if name not in NUMERIC and c.strip() not in ("", "-", "--")]
@@ -216,7 +223,9 @@ def main():
     a.add_argument("--n", type=int, default=1, choices=[1, 2, 3])
     a.add_argument("--limit", type=int, default=50)
     a.add_argument("--filter", action="append", default=[], metavar="COL=VALUE")
+    a.add_argument("--map", action="append", default=[], metavar="ИМЯ=СТОЛБЕЦ", help="как понимать столбец файла: \"Траты=Cost\"")
     o = a.parse_args()
+    MAP.update(m.rsplit("=", 1) for m in o.map if "=" in m)
     data = [load(f) for f in o.files]
     for f in o.filter:
         col, _, value = f.partition("=")

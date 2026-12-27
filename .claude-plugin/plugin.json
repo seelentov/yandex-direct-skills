@@ -1,0 +1,10 @@
+{
+  "name": "yandex-direct",
+  "version": "1.0.0",
+  "description": "17 скиллов для Яндекс Директа: аудит, запуск, семантика, минус-фразы, объявления, модерация, стратегии, РСЯ, товары, Метрика, отчёты, диагностика. Работают через API, браузер или файлы.",
+  "author": { "name": "seelentov", "url": "https://github.com/seelentov" },
+  "homepage": "https://github.com/seelentov/yandex-direct-skills",
+  "repository": "https://github.com/seelentov/yandex-direct-skills",
+  "license": "MIT",
+  "keywords": ["yandex-direct", "яндекс-директ", "ppc", "рся", "метрика", "контекстная-реклама"]
+}

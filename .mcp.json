@@ -1,0 +1,5 @@
+{
+  "mcpServers": {
+    "yandex-docs": { "type": "http", "url": "https://yandex.ru/docs/mcp" }
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "name": "yandex-direct-skills",
+  "description": "Скиллы для Яндекс Директа",
+  "owner": {
+    "name": "seelentov"
+  },
+  "plugins": [
+    {
+      "name": "yandex-direct",
+      "source": "./",
+      "description": "Набор скиллов для Яндекс Директа: от аудита и запуска до отчётов и диагностики"
+    }
+  ]
+}
